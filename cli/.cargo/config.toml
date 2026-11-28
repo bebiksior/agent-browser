@@ -1,0 +1,4 @@
+# Debug builds give the command dispatcher a large stack frame, and `confirm`
+# replays a command through it again, which overflows the default 2 MiB test thread.
+[env]
+RUST_MIN_STACK = "8388608"
