@@ -295,6 +295,7 @@ agent-browser network route <url> --body '{}'  # Mock response
 agent-browser network route <url> --body '{}' --allow-origin https://www.example.com  # Mock a cross-origin API for that page
 agent-browser network unroute [url]            # Remove routes
 agent-browser network requests                 # View tracked requests
+agent-browser network requests --json          # Full URLs, including inline image data
 agent-browser network requests --filter api    # Filter requests
 agent-browser network request <requestId>      # Full request/response detail incl. body
 agent-browser network request <requestId> --raw-out request.http  # Reconstructed raw HTTP request (mode 0600 on Unix)

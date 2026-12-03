@@ -1428,7 +1428,7 @@ fn parity_tools() -> Vec<Value> {
         tool(
             TOOL_NETWORK_REQUESTS,
             "Network requests",
-            "List captured network requests.",
+            "List captured network requests with full URLs, including inline image data.",
             json!({ "clear": { "type": "boolean" }, "filter": { "type": "string" }, "type": { "type": "string" }, "method": { "type": "string" }, "status": { "type": "string" } }),
             &[],
         ),

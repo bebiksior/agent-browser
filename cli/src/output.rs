@@ -5,6 +5,35 @@ use crate::connection::Response;
 
 static BOUNDARY_NONCE: OnceLock<String> = OnceLock::new();
 
+/// Abbreviate long inline images only when displaying the text request list.
+fn request_list_url(url: &str) -> std::borrow::Cow<'_, str> {
+    const PREFIX: &str = "data:image/";
+    if !url
+        .get(..PREFIX.len())
+        .is_some_and(|s| s.eq_ignore_ascii_case(PREFIX))
+    {
+        return url.into();
+    }
+    let Some((header, data)) = url.split_once(',') else {
+        return url.into();
+    };
+    if !header
+        .rsplit_once(';')
+        .is_some_and(|(_, encoding)| encoding.eq_ignore_ascii_case("base64"))
+    {
+        return url.into();
+    }
+    let (payload, suffix) = data.split_at(data.find(['?', '#']).unwrap_or(data.len()));
+    if payload.len() <= 256 {
+        return url.into();
+    }
+    format!(
+        "{header},… [{} encoded characters]{suffix}",
+        payload.chars().count()
+    )
+    .into()
+}
+
 /// Per-process nonce for content boundary markers. Uses a CSPRNG (getrandom) so
 /// that untrusted page content cannot predict or spoof the boundary delimiter.
 /// Process ID or timestamps would be insufficient since pages can read those.
@@ -1838,7 +1867,8 @@ fn print_primary_response(resp: &Response, action: Option<&str>, opts: &OutputOp
             } else {
                 for req in requests {
                     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("GET");
-                    let url = req.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                    let url =
+                        request_list_url(req.get("url").and_then(|v| v.as_str()).unwrap_or(""));
                     let resource_type = req
                         .get("resourceType")
                         .and_then(|v| v.as_str())
@@ -3577,7 +3607,7 @@ Subcommands:
     --body <json>            Respond with custom body
     --allow-origin <origin>  Let a page on <origin> read the mocked body cross-origin
   unroute [url]              Remove route (all if no URL)
-  requests [options]         List captured requests
+  requests [options]         List captured requests. Use --json for full inline image URLs.
     --clear                  Clear request log
     --filter <pattern>       Filter by URL pattern
     --type <types>           Filter by resource type (comma-separated: xhr,fetch,document)
@@ -5792,6 +5822,24 @@ pub fn print_version() {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn request_list_abbreviates_only_long_base64_image_payloads() {
+        let payload = "A".repeat(256);
+        for url in [
+            format!("data:image/png;base64,{payload}"),
+            format!("data:text/plain;base64,{payload}AAAA"),
+            format!("data:image/svg+xml,{payload}AAAA"),
+            format!("https://example.com/{payload}AAAA"),
+        ] {
+            assert_eq!(super::request_list_url(&url), url);
+        }
+        let url = format!("DATA:IMAGE/SVG+XML;charset=utf-8;BASE64,{payload}AAAA#icon");
+        assert_eq!(
+            super::request_list_url(&url),
+            "DATA:IMAGE/SVG+XML;charset=utf-8;BASE64,… [260 encoded characters]#icon"
+        );
+    }
 
     #[test]
     fn flow_save_text_shows_why_a_flow_is_not_local() {
