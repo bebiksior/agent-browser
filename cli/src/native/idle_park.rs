@@ -123,7 +123,13 @@ async fn park(state: &mut DaemonState) {
             visible.push((target.clone(), session.clone()));
         }
     }
+    let capture_active =
+        state.evidence.is_some() || state.har_recording || state.has_postmessage_monitor();
     if visible.is_empty() {
+        if !capture_active {
+            trim_browser_memory(&client, &pages).await;
+        }
+        trim_daemon_heap();
         return;
     }
     let Some(cover) = send(
@@ -161,6 +167,39 @@ async fn park(state: &mut DaemonState) {
     restore.sort_by_key(|target| Some(target) == active.as_ref());
     state.idle_park.cover = Some(cover);
     state.idle_park.restore = restore;
+    if !capture_active {
+        trim_browser_memory(&client, &pages).await;
+    }
+    trim_daemon_heap();
+}
+
+async fn trim_browser_memory(client: &CdpClient, pages: &[(String, String)]) {
+    // Use "moderate" rather than "critical" so Chromium purges caches without
+    // discarding backgrounded tabs (which would lose in-memory page state).
+    let _ = send(
+        client,
+        "Memory.simulatePressureNotification",
+        json!({ "level": "moderate" }),
+        None,
+    )
+    .await;
+    for (_, session) in pages {
+        let _ = send(
+            client,
+            "HeapProfiler.collectGarbage",
+            json!({}),
+            Some(session),
+        )
+        .await;
+    }
+}
+
+/// Returns freed glibc heap pages to the OS on Linux; no-op elsewhere.
+pub(crate) fn trim_daemon_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
+    }
 }
 
 async fn freeze_if_busy(state: &mut DaemonState, threshold: f64) {

@@ -173,6 +173,34 @@ impl HarContentMode {
 pub(crate) const HAR_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// Total budget for embedded bodies across one recording session.
 pub(crate) const HAR_MAX_TOTAL_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// Cap retained Fetch interception records per daemon so long-lived sessions
+/// with origin headers or routes do not grow unbounded.
+const MAX_INTERCEPTION_EVENTS: usize = 1000;
+
+#[derive(Default)]
+pub struct InterceptionLog {
+    entries: VecDeque<Value>,
+    dropped: usize,
+}
+
+impl InterceptionLog {
+    pub fn push(&mut self, event: Value) {
+        if self.entries.len() >= MAX_INTERCEPTION_EVENTS {
+            self.entries.pop_front();
+            self.dropped += 1;
+        }
+        self.entries.push_back(event);
+    }
+
+    pub fn total_count(&self) -> usize {
+        self.dropped + self.entries.len()
+    }
+
+    pub fn since(&self, start: usize) -> Vec<Value> {
+        let offset = start.saturating_sub(self.dropped);
+        self.entries.iter().skip(offset).cloned().collect()
+    }
+}
 
 #[derive(Clone, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -847,7 +875,7 @@ pub struct DaemonState {
     pub confirm_actions: Option<ConfirmActions>,
     pub inspect_server: Option<InspectServer>,
     pub routes: Arc<RwLock<Vec<RouteEntry>>>,
-    pub interception_events: Arc<RwLock<Vec<Value>>>,
+    pub interception_events: Arc<RwLock<InterceptionLog>>,
     pub tracked_requests: RequestTracker,
     pub request_tracking: bool,
     pub active_frame_id: Option<String>,
@@ -1149,7 +1177,7 @@ impl DaemonState {
                 .and_then(ConfirmActions::parse),
             inspect_server: None,
             routes: Arc::new(RwLock::new(Vec::new())),
-            interception_events: Arc::new(RwLock::new(Vec::new())),
+            interception_events: Arc::new(RwLock::new(InterceptionLog::default())),
             tracked_requests: RequestTracker::new(),
             request_tracking: false,
             active_frame_id: None,
@@ -11233,7 +11261,7 @@ async fn handle_evidence_start(cmd: &Value, state: &mut DaemonState) -> Result<V
     state.evidence_network_start = state.tracked_requests.len();
     state.evidence_har_start = state.har_entries.len();
     state.evidence_started_har = !state.har_recording;
-    state.evidence_interception_start = state.interception_events.read().await.len();
+    state.evidence_interception_start = state.interception_events.read().await.total_count();
     state.evidence_screenshots.clear();
     state.evidence_initial_frames = active_frame_graph(state)
         .await
@@ -11337,11 +11365,11 @@ async fn handle_evidence_stop(state: &mut DaemonState) -> Result<Value, String> 
     }
     let har = json!({ "log": har_log });
     let routes = state.routes.read().await.clone();
-    let interception_events = state.interception_events.read().await;
-    let interception_events = interception_events[state
-        .evidence_interception_start
-        .min(interception_events.len())..]
-        .to_vec();
+    let interception_events = state
+        .interception_events
+        .read()
+        .await
+        .since(state.evidence_interception_start);
     let interceptions = vec![json!({
         "rules": routes,
         "events": interception_events,
@@ -11396,7 +11424,11 @@ async fn handle_evidence_stop(state: &mut DaemonState) -> Result<Value, String> 
         state
             .har_entries
             .truncate(state.evidence_har_start.min(state.har_entries.len()));
+        state.har_entries.shrink_to_fit();
+        state.har_progress.clear();
+        state.har_progress.shrink_to_fit();
         state.har_body_total_bytes = 0;
+        super::idle_park::trim_daemon_heap();
     }
     state.evidence_har_start = 0;
     state.evidence_started_har = false;
@@ -16578,10 +16610,13 @@ pub(crate) async fn handle_har_stop(cmd: &Value, state: &mut DaemonState) -> Res
     std::fs::write(&path, har_str).map_err(|e| format!("Failed to write HAR: {}", e))?;
 
     state.har_entries.clear();
+    state.har_entries.shrink_to_fit();
 
     state.har_progress.clear();
+    state.har_progress.shrink_to_fit();
     state.har_recording = false;
     state.har_body_total_bytes = 0;
+    super::idle_park::trim_daemon_heap();
 
     Ok(json!({ "path": path, "requestCount": request_count }))
 }

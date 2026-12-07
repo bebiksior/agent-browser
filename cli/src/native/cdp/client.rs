@@ -579,7 +579,7 @@ impl CdpClient {
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let raw_pending: RawPendingMap = Arc::new(Mutex::new(HashMap::new()));
         let (event_tx, _) = broadcast::channel(4096);
-        let (raw_tx, _) = broadcast::channel(4096);
+        let (raw_tx, _) = broadcast::channel(1024);
         let execution_contexts: ExecutionContextMap = Arc::new(RwLock::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
 

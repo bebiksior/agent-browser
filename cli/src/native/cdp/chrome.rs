@@ -434,6 +434,17 @@ fn webgl_setting_enables(value: Option<&str>) -> bool {
     !value.is_some_and(|v| matches!(v.trim().to_lowercase().as_str(), "0" | "false" | "no"))
 }
 
+fn gpu_flags(webgpu: bool, webgl: bool) -> &'static [&'static str] {
+    if webgpu || webgl {
+        // Allow software WebGL fallback in both modes. Headed Chrome under Xvfb
+        // can lack a GPU too; this opt-in keeps WebGL available without forcing
+        // software rendering on machines with a supported hardware backend.
+        &["--enable-unsafe-swiftshader"]
+    } else {
+        &["--disable-3d-apis", "--disable-gpu-rasterization"]
+    }
+}
+
 struct ChromeArgs {
     args: Vec<String>,
     user_data_dir: PathBuf,
@@ -456,17 +467,25 @@ fn build_chrome_args(options: &LaunchOptions) -> Result<ChromeArgs, String> {
         enable_features.push("Vulkan".to_string());
     }
 
-    // User-supplied --enable-features values are merged into that single
-    // flag too: appending them as a second switch would silently clobber
-    // the preset's features (e.g. drop the WebGPU preset's Vulkan). To turn
-    // a preset feature off, pass --disable-features=<name>, which Chrome
-    // resolves as disabled.
+    // User-supplied --enable-features and --disable-features values are merged
+    // into single flags: appending a second switch would silently clobber the
+    // preset's features (e.g. drop Translate or the WebGPU preset's Vulkan).
+    // To turn a preset feature off, pass --disable-features=<name>, which
+    // Chrome resolves as disabled.
+    let mut disable_features: Vec<String> =
+        vec!["Translate".to_string(), "BackForwardCache".to_string()];
     let mut user_args: Vec<String> = Vec::new();
     for arg in &options.args {
         if let Some(values) = arg.strip_prefix("--enable-features=") {
             for feature in values.split(',').map(str::trim).filter(|f| !f.is_empty()) {
                 if !enable_features.iter().any(|f| f == feature) {
                     enable_features.push(feature.to_string());
+                }
+            }
+        } else if let Some(values) = arg.strip_prefix("--disable-features=") {
+            for feature in values.split(',').map(str::trim).filter(|f| !f.is_empty()) {
+                if !disable_features.iter().any(|f| f == feature) {
+                    disable_features.push(feature.to_string());
                 }
             }
         } else {
@@ -487,7 +506,7 @@ fn build_chrome_args(options: &LaunchOptions) -> Result<ChromeArgs, String> {
         "--disable-popup-blocking".to_string(),
         "--disable-prompt-on-repost".to_string(),
         "--disable-sync".to_string(),
-        "--disable-features=Translate".to_string(),
+        format!("--disable-features={}", disable_features.join(",")),
         format!("--enable-features={}", enable_features.join(",")),
         "--metrics-recording-only".to_string(),
     ];
@@ -514,13 +533,8 @@ fn build_chrome_args(options: &LaunchOptions) -> Result<ChromeArgs, String> {
         args.push("--use-mock-keychain".to_string());
     }
 
-    if options.webgpu || webgl_enabled() {
-        // Allow software WebGL fallback in both modes. Headed Chrome under Xvfb
-        // can lack a GPU too; this opt-in keeps WebGL available without forcing
-        // software rendering on machines with a supported hardware backend.
-        args.push("--enable-unsafe-swiftshader".to_string());
-    } else {
-        args.push("--disable-3d-apis".to_string());
+    for flag in gpu_flags(options.webgpu, webgl_enabled()) {
+        args.push((*flag).to_string());
     }
 
     let effectively_headless = options.effectively_headless();
@@ -2805,6 +2819,37 @@ exec sleep 60
         if let Some(ref dir) = result.temp_user_data_dir {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn test_build_args_merges_disable_features() {
+        let opts = LaunchOptions {
+            args: vec!["--disable-features=HttpsUpgrades,Translate".to_string()],
+            ..Default::default()
+        };
+        let result = build_chrome_args(&opts).unwrap();
+        let flags: Vec<&String> = result
+            .args
+            .iter()
+            .filter(|a| a.starts_with("--disable-features="))
+            .collect();
+        assert_eq!(
+            flags,
+            vec!["--disable-features=Translate,BackForwardCache,HttpsUpgrades"]
+        );
+        if let Some(ref dir) = result.temp_user_data_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn test_build_args_disables_gpu_rasterization_when_webgl_off() {
+        assert_eq!(
+            gpu_flags(false, false),
+            &["--disable-3d-apis", "--disable-gpu-rasterization"]
+        );
+        assert_eq!(gpu_flags(false, true), &["--enable-unsafe-swiftshader"]);
+        assert_eq!(gpu_flags(true, false), &["--enable-unsafe-swiftshader"]);
     }
 
     #[test]

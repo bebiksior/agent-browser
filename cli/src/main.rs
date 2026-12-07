@@ -1567,7 +1567,13 @@ fn main() {
             exit(1);
         }
         tls::configure_process_from_env();
-        let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
+        // A daemon drives one browser session; capping worker threads avoids
+        // spawning N-core threads and glibc malloc arenas per session.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("Failed to create tokio runtime");
         rt.block_on(native::daemon::run_daemon(&session));
         return;
     }
