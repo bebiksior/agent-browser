@@ -92,6 +92,7 @@ fn test_daemon_shutdown_removes_daemon_files_and_keeps_persistent_ones() {
         fs::write(d.path(ext), format!("dummy-{ext}")).unwrap();
     }
     fs::write(d.path("target"), "target-content").unwrap();
+    fs::write(d.path("idle-resume"), "https://example.com/page").unwrap();
     fs::write(d.path("log"), "log-content").unwrap();
 
     d.request_shutdown();
@@ -110,6 +111,7 @@ fn test_daemon_shutdown_removes_daemon_files_and_keeps_persistent_ones() {
         assert!(!d.path(ext).exists(), "{ext} should be removed");
     }
     assert_eq!(read(&d.path("target")), "target-content");
+    assert_eq!(read(&d.path("idle-resume")), "https://example.com/page");
     assert_eq!(read(&d.path("log")), "log-content");
 }
 

@@ -4803,6 +4803,14 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
                 }
             }
         }
+
+        if lifecycle_launched {
+            if let Some(resume_url) = super::idle_park::take_idle_resume(&state.session_id) {
+                if should_restore_idle_url(action, auth_login_no_navigate) {
+                    restore_idle_resume_url(state, &resume_url).await;
+                }
+            }
+        }
     }
 
     if let Some(mgr) = state.browser.as_mut() {
@@ -4894,6 +4902,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
             };
             match result {
                 Ok(data) => {
+                    super::idle_park::clear_idle_resume(&state.session_id);
                     settle_awaited_settings(state, &mut settings_outcome);
                     state.webmcp_enabled = state.settings.webmcp();
                     Ok(data)
@@ -8879,6 +8888,70 @@ async fn handle_navigate(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
     .await
 }
 
+const IDLE_RESUME_NAVIGATE_TIMEOUT_MS: u64 = 10_000;
+
+fn should_restore_idle_url(action: &str, auth_login_no_navigate: bool) -> bool {
+    match action {
+        "navigate" | "diff_url" | "launch" | "close" => false,
+        "auth_login" => auth_login_no_navigate,
+        _ => true,
+    }
+}
+
+async fn restore_idle_resume_url(state: &mut DaemonState, resume_url: &str) {
+    if state.ensure_navigation_allowed(resume_url).await.is_err() {
+        return;
+    }
+    if state
+        .browser
+        .as_ref()
+        .is_some_and(|mgr| mgr.chrome_pid().is_some())
+    {
+        match navigate_active_page_controlled(
+            state,
+            resume_url,
+            WaitUntil::DomContentLoaded,
+            true,
+            Some(IDLE_RESUME_NAVIGATE_TIMEOUT_MS),
+        )
+        .await
+        {
+            Ok(data) => {
+                if data.pointer("/navigation/status").and_then(Value::as_str) == Some("dialog") {
+                    let _ = state.drain_cdp_events_background().await;
+                }
+            }
+            Err(e) => {
+                state.push_action_warning(&format!(
+                    "Reopened browser after idle timeout, but restoring {} failed: {}",
+                    tab_binding::sanitize_url(resume_url),
+                    e
+                ));
+            }
+        }
+    } else if state.firefox.as_ref().is_some_and(|ff| !ff.is_attached()) {
+        let wait = bidi::navigation::Wait::from_wait_until(
+            Some("domcontentloaded"),
+            IDLE_RESUME_NAVIGATE_TIMEOUT_MS,
+        );
+        if let Err(e) = bidi::navigation::load(
+            state,
+            bidi::navigation::Load::Url {
+                url: resume_url,
+                wait,
+            },
+        )
+        .await
+        {
+            state.push_action_warning(&format!(
+                "Reopened browser after idle timeout, but restoring {} failed: {}",
+                tab_binding::sanitize_url(resume_url),
+                e
+            ));
+        }
+    }
+}
+
 /// Navigate the active page and drop element refs and frame scope. Every
 /// command that replaces the active document must go through here, or a
 /// stale `@e3` from the previous page keeps resolving. WebMCP page state is
@@ -9338,6 +9411,7 @@ async fn close_session(state: &mut DaemonState, forget_settings: bool) -> Result
         Err(e) => Some(e),
     };
     let settings_clear_error = if forget_settings {
+        super::idle_park::clear_idle_resume(&state.session_id);
         state.store.clear().err()
     } else {
         None
@@ -33552,5 +33626,19 @@ mod firefox_routing_tests {
             server.firefox_live_context().await.as_deref(),
             Some("ctx-popup")
         );
+    }
+
+    #[test]
+    fn test_should_restore_idle_url_skips_explicit_navigation_commands() {
+        assert!(!should_restore_idle_url("navigate", false));
+        assert!(!should_restore_idle_url("diff_url", false));
+        assert!(!should_restore_idle_url("launch", false));
+        assert!(!should_restore_idle_url("close", false));
+        assert!(!should_restore_idle_url("auth_login", false));
+        assert!(should_restore_idle_url("auth_login", true));
+        assert!(should_restore_idle_url("evaluate", false));
+        assert!(should_restore_idle_url("snapshot", false));
+        assert!(should_restore_idle_url("url", false));
+        assert!(should_restore_idle_url("state_save", false));
     }
 }

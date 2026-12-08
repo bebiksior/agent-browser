@@ -406,9 +406,7 @@ async fn run_socket_server(
                         DEFAULT_IDLE_TIMEOUT_MS / 60_000
                     );
                 }
-                idle_park::resume(&mut s).await;
-                let _ = auto_save_restore_state(&mut s).await;
-                let _ = close_all_browser_backends(&mut s).await;
+                shutdown_on_idle(&mut s).await;
                 break;
             }
             _ = idle_activity.notified() => {
@@ -559,9 +557,7 @@ async fn run_socket_server(
                         DEFAULT_IDLE_TIMEOUT_MS / 60_000
                     );
                 }
-                idle_park::resume(&mut s).await;
-                let _ = auto_save_restore_state(&mut s).await;
-                let _ = close_all_browser_backends(&mut s).await;
+                shutdown_on_idle(&mut s).await;
                 break;
             }
             _ = idle_activity.notified() => {
@@ -597,6 +593,13 @@ async fn run_socket_server(
 type IdleLock = std::pin::Pin<
     Box<dyn std::future::Future<Output = tokio::sync::OwnedMutexGuard<DaemonState>> + Send>,
 >;
+
+async fn shutdown_on_idle(state: &mut DaemonState) {
+    idle_park::resume(state).await;
+    idle_park::record_idle_resume(state).await;
+    let _ = auto_save_restore_state(state).await;
+    let _ = close_all_browser_backends(state).await;
+}
 
 /// Run the periodic browser maintenance tick in the background, skipping it
 /// when a command holds the state lock. A skipped tick loses nothing: CDP

@@ -9,6 +9,8 @@
 //! core is then frozen. The next command undoes all of it before it runs.
 
 use std::env;
+use std::fs;
+use std::io::Write;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,6 +19,7 @@ use serde_json::{json, Value};
 use super::actions::DaemonState;
 use super::cdp::client::CdpClient;
 use super::stream::IdleActivity;
+use crate::session_files::SessionFile;
 
 /// Not tracked as a tab (see `should_track_target`), so agents never see it.
 const COVER_URL: &str = "chrome://version/";
@@ -199,6 +202,96 @@ pub(crate) fn trim_daemon_heap() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
         libc::malloc_trim(0);
+    }
+}
+
+/// Only HTTP(S) URLs are safe to reopen after an idle shutdown, with any
+/// embedded credentials stripped.
+pub(crate) fn sanitize_resume_url(raw: &str) -> Option<String> {
+    let mut parsed = url::Url::parse(raw.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    Some(parsed.to_string())
+}
+
+/// Persists `raw_url` for reopening on the next launch after an idle shutdown,
+/// or clears any previous resume file when the URL is not resumable.
+pub(crate) fn save_idle_resume(session: &str, raw_url: &str) {
+    let Some(url) = sanitize_resume_url(raw_url) else {
+        clear_idle_resume(session);
+        return;
+    };
+    let path = SessionFile::IdleResume.path(session);
+    if let Some(dir) = path.parent() {
+        if fs::create_dir_all(dir).is_err() {
+            return;
+        }
+    }
+    let tmp = path.with_extension(format!("idle-resume.tmp.{}", std::process::id()));
+    let write_result = (|| -> std::io::Result<()> {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        file.write_all(url.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, &path)
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+/// Reads and immediately removes the saved idle-resume URL for `session`.
+pub(crate) fn take_idle_resume(session: &str) -> Option<String> {
+    let path = SessionFile::IdleResume.path(session);
+    let raw = fs::read_to_string(&path).ok()?;
+    let _ = fs::remove_file(&path);
+    sanitize_resume_url(&raw)
+}
+
+/// Removes any saved idle-resume URL for `session`.
+pub(crate) fn clear_idle_resume(session: &str) {
+    let _ = fs::remove_file(SessionFile::IdleResume.path(session));
+}
+
+/// Records the active page URL of an owned local browser right before idle
+/// shutdown so the next command can reopen the page instead of landing on
+/// `about:blank`.
+pub(crate) async fn record_idle_resume(state: &mut DaemonState) {
+    let url = if let Some(ref browser) = state.browser {
+        if browser.chrome_pid().is_some() {
+            match tokio::time::timeout(CDP_TIMEOUT, browser.get_url()).await {
+                Ok(Ok(url)) => Some(url),
+                _ => browser.binding_snapshot().map(|(_, url)| url),
+            }
+        } else {
+            None
+        }
+    } else if let Some(ref ff) = state.firefox {
+        if !ff.is_attached() {
+            tokio::time::timeout(CDP_TIMEOUT, ff.url())
+                .await
+                .ok()
+                .and_then(Result::ok)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    match url {
+        Some(url) => save_idle_resume(&state.session_id, &url),
+        None => clear_idle_resume(&state.session_id),
     }
 }
 
@@ -481,5 +574,52 @@ mod tests {
         let percent = cpu_percent(per_second * 5, Duration::from_secs(10));
         assert!((percent - 50.0).abs() < 0.01);
         assert_eq!(cpu_percent(10, Duration::ZERO), 0.0);
+    }
+
+    #[test]
+    fn test_sanitize_resume_url_allows_http_and_strips_credentials() {
+        assert_eq!(
+            sanitize_resume_url("https://user:pass@app.example.com/dash?tab=1#sec"),
+            Some("https://app.example.com/dash?tab=1#sec".to_string())
+        );
+        assert_eq!(
+            sanitize_resume_url("http://127.0.0.1:8080/login"),
+            Some("http://127.0.0.1:8080/login".to_string())
+        );
+        assert_eq!(sanitize_resume_url("about:blank"), None);
+        assert_eq!(sanitize_resume_url("chrome://version/"), None);
+        assert_eq!(sanitize_resume_url("data:text/html,hi"), None);
+        assert_eq!(sanitize_resume_url("file:///etc/passwd"), None);
+        assert_eq!(sanitize_resume_url(""), None);
+    }
+
+    #[test]
+    fn test_idle_resume_save_take_and_clear() {
+        let guard = crate::test_utils::EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_NAMESPACE",
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        guard.remove("XDG_RUNTIME_DIR");
+        guard.remove("AGENT_BROWSER_NAMESPACE");
+
+        save_idle_resume("s1", "https://app.example.com/projects?id=7#top");
+        assert_eq!(
+            take_idle_resume("s1"),
+            Some("https://app.example.com/projects?id=7#top".to_string())
+        );
+        // Consumed on first take.
+        assert_eq!(take_idle_resume("s1"), None);
+
+        save_idle_resume("s1", "https://app.example.com/a");
+        // Saving a non-resumable URL clears the previous file.
+        save_idle_resume("s1", "about:blank");
+        assert_eq!(take_idle_resume("s1"), None);
+
+        save_idle_resume("s1", "https://app.example.com/b");
+        clear_idle_resume("s1");
+        assert_eq!(take_idle_resume("s1"), None);
     }
 }

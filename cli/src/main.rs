@@ -1303,6 +1303,7 @@ fn run_dashboard_stop(json_mode: bool) {
 /// session contained.
 fn clear_closed_session(session: &str) {
     tls::clear_session(session);
+    native::idle_park::clear_idle_resume(session);
     if let Err(e) = session_settings::clear_file(session) {
         eprintln!("{} {}", color::warning_indicator(), e);
     }
